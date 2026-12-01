@@ -1,4 +1,4 @@
-Jackson Woolfolk
+#Jackson Woolfolk
 install.packages(c("glmnet", "ranger", "xgboost", "pROC", "fredr"))
 
 library(tidyverse)
@@ -254,4 +254,109 @@ elec_accuracy(elec_fc2)
 ### the boosting and quadratic models have improved RMSE and MAE with the addition of TempLag1 and made quadratic the better estimator. This indicating that yesterday's temperature is a useful predictor for peak electricity demand.
 
 ### 4
+fredr_set_key("b410dc5ee518924491ee7b9952d56e82")  
+
+### 4.1
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+### 4.2
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]
+    ))
+  }
+  out
+}
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+### 4.3
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+### 4.3 a The best predictor for h=3 was 'logit_unemp', and logit_term for h=12. Neither beat the Breir benchmark score at both horizons.
+## the difference between he short and long term scores comes from the change in time until a recession hapens
+
+### 4.3 b the random foreest was wordse than the logit models at both horizons because the forest models overfit the effect of recessions more often than a simple logit model.
+
+### 4.4 a
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+# the forecast probability spikes after a recession has happened, so when policy acts with long lags, there isn't enough time to prevent a recession
+
+### 4.4 b
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+# we compare 'avg_forecast' to 'share_recession' and see that where 'avg_forecast' > 'share_recession' bins are overpredicting, and underpredicting where 'avg_forecast' < 'share_recession'
+
+### 4.4 c
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+#If missing a recession is much costlier than a false alarm, the manufacturer should lower the 25% threshold. A lower cutoff triggers warnings earlier and catches more recessions with an acceptable ammount of false alarms
+
+
+
+
+
+
+
+
 
